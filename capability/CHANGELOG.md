@@ -7,7 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+* New [Set] type: a normalized capability set backed by the two 32-bit
+  words of the kernel capability ABI. It supports every current capability
+  bit as well as future, yet unknown bits (0..63), together with [NewSet],
+  [ParseCap], [ParseSet], and set comparison ([Set.Equal], [Set.Contains],
+  [Set.SubsetOf], [Set.Overlaps], [Set.Compare]).
+* New optional [SetCapabilities] interface, implemented by the objects
+  returned by [NewPid2] and [NewFile2]. It exposes whole sets via
+  `SetOf`, replaces them via `Sets` and `ParseSet`, and compares them via
+  `CompareSet`. The existing [Capabilities] interface is unchanged, so
+  third-party implementations keep compiling.
+* [ParseSet] and [NewSet] reject empty input, duplicate entries, and
+  values outside the representable range with [ErrEmptySet] /
+  [ErrInvalidCap], and never return a partially built set.
+
+### Changed
+* [Cap.String] now renders unknown capabilities as `cap_<number>` rather
+  than the lossy, indistinguishable `"unknown"`, so unknown bits survive
+  a format/parse round trip. Known capability names are unchanged.
+* Set comparison and formatting both use the same canonical (ascending
+  numeric) order, making repeated parse/format round trips stable.
+
 ### Fixed
+* Out-of-range [Cap] values (negative or greater than 63) can no longer
+  wrap around the two-word index and read or modify an unrelated
+  capability bit in [Capabilities.Get], [Capabilities.Set] and
+  [Capabilities.Unset]. They are now ignored.
+* Large numeric inputs to [ParseCap] (for example a value that overflows
+  the signed [Cap] type) are rejected instead of wrapping into a valid,
+  potentially granted capability.
+* [Capabilities.StringCap] now iterates the full ABI range instead of
+  stopping at the running kernel's last capability, so unknown bits are
+  preserved in the formatted output rather than silently dropped.
 * [Load] now reads ambient and bounding capabilities of the current thread,
   rather than of the main thread. Before this change, when called from a
   thread other than the main one, it could return wrong values. (#273)
@@ -111,7 +143,14 @@ This is an initial release since the fork.
 
 <!-- Doc links (please keep sorted). -->
 [Apply]: https://pkg.go.dev/github.com/moby/sys/capability#Capabilities.Apply
+[Cap.String]: https://pkg.go.dev/github.com/moby/sys/capability#Cap.String
+[Capabilities.Get]: https://pkg.go.dev/github.com/moby/sys/capability#Capabilities.Get
+[Capabilities.Set]: https://pkg.go.dev/github.com/moby/sys/capability#Capabilities.Set
+[Capabilities.StringCap]: https://pkg.go.dev/github.com/moby/sys/capability#Capabilities.StringCap
+[Capabilities.Unset]: https://pkg.go.dev/github.com/moby/sys/capability#Capabilities.Unset
 [DropBound]: https://pkg.go.dev/github.com/moby/sys/capability#DropBound
+[ErrEmptySet]: https://pkg.go.dev/github.com/moby/sys/capability#ErrEmptySet
+[ErrInvalidCap]: https://pkg.go.dev/github.com/moby/sys/capability#ErrInvalidCap
 [GetAmbient]: https://pkg.go.dev/github.com/moby/sys/capability#GetAmbient
 [GetBound]: https://pkg.go.dev/github.com/moby/sys/capability#GetBound
 [LastCap]: https://pkg.go.dev/github.com/moby/sys/capability#LastCap
@@ -123,8 +162,18 @@ This is an initial release since the fork.
 [NewFile]: https://pkg.go.dev/github.com/moby/sys/capability#NewFile
 [NewPid2]: https://pkg.go.dev/github.com/moby/sys/capability#NewPid2
 [NewPid]: https://pkg.go.dev/github.com/moby/sys/capability#NewPid
+[NewSet]: https://pkg.go.dev/github.com/moby/sys/capability#NewSet
+[ParseCap]: https://pkg.go.dev/github.com/moby/sys/capability#ParseCap
+[ParseSet]: https://pkg.go.dev/github.com/moby/sys/capability#ParseSet
 [ResetAmbient]: https://pkg.go.dev/github.com/moby/sys/capability#ResetAmbient
+[Set.Compare]: https://pkg.go.dev/github.com/moby/sys/capability#Set.Compare
+[Set.Contains]: https://pkg.go.dev/github.com/moby/sys/capability#Set.Contains
+[Set.Equal]: https://pkg.go.dev/github.com/moby/sys/capability#Set.Equal
+[Set.Overlaps]: https://pkg.go.dev/github.com/moby/sys/capability#Set.Overlaps
+[Set.SubsetOf]: https://pkg.go.dev/github.com/moby/sys/capability#Set.SubsetOf
 [SetAmbient]: https://pkg.go.dev/github.com/moby/sys/capability#SetAmbient
+[SetCapabilities]: https://pkg.go.dev/github.com/moby/sys/capability#SetCapabilities
+[Set]: https://pkg.go.dev/github.com/moby/sys/capability#Set
 
 <!-- Minor releases. -->
 [0.5.0]: https://github.com/moby/sys/releases/tag/capability%2Fv0.5.0

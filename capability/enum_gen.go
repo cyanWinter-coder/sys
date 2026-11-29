@@ -2,6 +2,8 @@
 
 package capability
 
+import "fmt"
+
 func (c Cap) String() string {
 	switch c {
 	case CAP_CHOWN:
@@ -87,7 +89,7 @@ func (c Cap) String() string {
 	case CAP_CHECKPOINT_RESTORE:
 		return "checkpoint_restore"
 	}
-	return "unknown"
+	return fmt.Sprintf("cap_%d", c)
 }
 
 func list() []Cap {

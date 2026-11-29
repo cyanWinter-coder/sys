@@ -61,6 +61,35 @@ type Capabilities interface {
 	Apply(kind CapType) error
 }
 
+// SetCapabilities is implemented by [Capabilities] values that can expose
+// and replace whole capability sets as the normalized [Set] type. Use a
+// type assertion to discover it, so existing third-party implementations
+// of [Capabilities] keep compiling:
+//
+//	sc, ok := c.(capability.SetCapabilities)
+type SetCapabilities interface {
+	Capabilities
+
+	// SetOf returns a normalized copy of the capabilities in the given
+	// set. Unknown capability bits are preserved verbatim.
+	SetOf(which CapType) Set
+
+	// Sets replaces the bits of every set selected by which with those
+	// of s. It returns an error without changing any state if s holds a
+	// bit outside the kernel capability ABI range.
+	Sets(which CapType, s Set) error
+
+	// ParseSet parses s (see [ParseSet]) and stores the resulting [Set]
+	// in every set selected by which. A parse error leaves all state
+	// untouched and produces no partial set.
+	ParseSet(which CapType, s string) error
+
+	// CompareSet reports how the capabilities in the given set relate to
+	// s. The comparison uses the same normalized representation as
+	// [SetOf], so unknown bits can never widen a grant.
+	CompareSet(which CapType, s Set) SetComparison
+}
+
 // NewPid initializes a new [Capabilities] object for given pid when
 // it is nonzero, or for the current process if pid is 0.
 //

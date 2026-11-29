@@ -104,12 +104,24 @@ func capUpperMask() uint32 {
 	return (uint32(1) << (uint(last) - 31)) - 1
 }
 
-func mkStringCap(c Capabilities, which CapType) (ret string) {
-	last, err := lastCap()
-	if err != nil {
-		return ""
+// capIndex returns the 32-bit word index (0 or 1) and the bit within that
+// word for capability c. The boolean result is false when c falls outside
+// the two words of the kernel capability ABI v3, so out-of-range values
+// can never wrap around and touch an unrelated or out-of-bounds word.
+func capIndex(c Cap) (word, bit uint, ok bool) {
+	if c < 0 || c > maxCap {
+		return 0, 0, false
 	}
-	for i, first := Cap(0), true; i <= last; i++ {
+	return uint(c) >> 5, uint(c) & 31, true
+}
+
+func mkStringCap(c Capabilities, which CapType) (ret string) {
+	// Iterate over every bit the kernel ABI can represent rather than
+	// stopping at the running kernel's last supported capability, so bits
+	// this package does not know about (or the kernel has not enabled)
+	// are preserved instead of being silently dropped. Cap.String renders
+	// such bits as "cap_<n>".
+	for i, first := Cap(0), true; i <= maxCap; i++ {
 		if !c.Get(which, i) {
 			continue
 		}
@@ -182,23 +194,22 @@ type capsV3 struct {
 }
 
 func (c *capsV3) Get(which CapType, what Cap) bool {
-	var i uint
-	if what > 31 {
-		i = uint(what) >> 5
-		what %= 32
+	i, bit, ok := capIndex(what)
+	if !ok {
+		return false
 	}
 
 	switch which {
 	case EFFECTIVE:
-		return (1<<uint(what))&c.data[i].effective != 0
+		return (1<<bit)&c.data[i].effective != 0
 	case PERMITTED:
-		return (1<<uint(what))&c.data[i].permitted != 0
+		return (1<<bit)&c.data[i].permitted != 0
 	case INHERITABLE:
-		return (1<<uint(what))&c.data[i].inheritable != 0
+		return (1<<bit)&c.data[i].inheritable != 0
 	case BOUNDING:
-		return (1<<uint(what))&c.bounds[i] != 0
+		return (1<<bit)&c.bounds[i] != 0
 	case AMBIENT:
-		return (1<<uint(what))&c.ambient[i] != 0
+		return (1<<bit)&c.ambient[i] != 0
 	}
 
 	return false
@@ -242,52 +253,51 @@ func (c *capsV3) Full(which CapType) bool {
 
 func (c *capsV3) Set(which CapType, caps ...Cap) {
 	for _, what := range caps {
-		var i uint
-		if what > 31 {
-			i = uint(what) >> 5
-			what %= 32
+		i, bit, ok := capIndex(what)
+		if !ok {
+			// Ignore values the kernel ABI cannot represent.
+			continue
 		}
 
 		if which&EFFECTIVE != 0 {
-			c.data[i].effective |= 1 << uint(what)
+			c.data[i].effective |= 1 << bit
 		}
 		if which&PERMITTED != 0 {
-			c.data[i].permitted |= 1 << uint(what)
+			c.data[i].permitted |= 1 << bit
 		}
 		if which&INHERITABLE != 0 {
-			c.data[i].inheritable |= 1 << uint(what)
+			c.data[i].inheritable |= 1 << bit
 		}
 		if which&BOUNDING != 0 {
-			c.bounds[i] |= 1 << uint(what)
+			c.bounds[i] |= 1 << bit
 		}
 		if which&AMBIENT != 0 {
-			c.ambient[i] |= 1 << uint(what)
+			c.ambient[i] |= 1 << bit
 		}
 	}
 }
 
 func (c *capsV3) Unset(which CapType, caps ...Cap) {
 	for _, what := range caps {
-		var i uint
-		if what > 31 {
-			i = uint(what) >> 5
-			what %= 32
+		i, bit, ok := capIndex(what)
+		if !ok {
+			continue
 		}
 
 		if which&EFFECTIVE != 0 {
-			c.data[i].effective &= ^(1 << uint(what))
+			c.data[i].effective &^= 1 << bit
 		}
 		if which&PERMITTED != 0 {
-			c.data[i].permitted &= ^(1 << uint(what))
+			c.data[i].permitted &^= 1 << bit
 		}
 		if which&INHERITABLE != 0 {
-			c.data[i].inheritable &= ^(1 << uint(what))
+			c.data[i].inheritable &^= 1 << bit
 		}
 		if which&BOUNDING != 0 {
-			c.bounds[i] &= ^(1 << uint(what))
+			c.bounds[i] &^= 1 << bit
 		}
 		if which&AMBIENT != 0 {
-			c.ambient[i] &= ^(1 << uint(what))
+			c.ambient[i] &^= 1 << bit
 		}
 	}
 }
@@ -338,6 +348,68 @@ func (c *capsV3) StringCap(which CapType) (ret string) {
 
 func (c *capsV3) String() (ret string) {
 	return mkString(c, BOUNDING)
+}
+
+// SetOf returns a normalized copy of the requested capability set. The
+// returned [Set] preserves unknown bits verbatim.
+func (c *capsV3) SetOf(which CapType) Set {
+	var s Set
+	switch which {
+	case EFFECTIVE:
+		s = Set{lo: c.data[0].effective, hi: c.data[1].effective}
+	case PERMITTED:
+		s = Set{lo: c.data[0].permitted, hi: c.data[1].permitted}
+	case INHERITABLE:
+		s = Set{lo: c.data[0].inheritable, hi: c.data[1].inheritable}
+	case BOUNDING:
+		s = Set{lo: c.bounds[0], hi: c.bounds[1]}
+	case AMBIENT:
+		s = Set{lo: c.ambient[0], hi: c.ambient[1]}
+	}
+	return s
+}
+
+// Sets replaces the bits of every set selected by which with those of s.
+// It returns an error if s contains a capability outside the kernel ABI
+// range; the in-memory state is left untouched in that case.
+func (c *capsV3) Sets(which CapType, s Set) error {
+	for _, cap := range s.List() {
+		if _, _, ok := capIndex(cap); !ok {
+			return fmt.Errorf("%w: %d", ErrInvalidCap, cap)
+		}
+	}
+	if which&EFFECTIVE != 0 {
+		c.data[0].effective, c.data[1].effective = s.lo, s.hi
+	}
+	if which&PERMITTED != 0 {
+		c.data[0].permitted, c.data[1].permitted = s.lo, s.hi
+	}
+	if which&INHERITABLE != 0 {
+		c.data[0].inheritable, c.data[1].inheritable = s.lo, s.hi
+	}
+	if which&BOUNDING != 0 {
+		c.bounds[0], c.bounds[1] = s.lo, s.hi
+	}
+	if which&AMBIENT != 0 {
+		c.ambient[0], c.ambient[1] = s.lo, s.hi
+	}
+	return nil
+}
+
+// ParseSet parses s into a normalized [Set] and stores it in every set
+// selected by which. A parse error leaves the in-memory state untouched.
+func (c *capsV3) ParseSet(which CapType, s string) error {
+	set, err := ParseSet(s)
+	if err != nil {
+		return err
+	}
+	return c.Sets(which, set)
+}
+
+// CompareSet reports the relationship between the requested set and s.
+// Unknown bits participate in the comparison.
+func (c *capsV3) CompareSet(which CapType, s Set) SetComparison {
+	return compareSets(c.SetOf(which), s)
 }
 
 // openStatus opens the status file of the current thread (rather than of
@@ -518,22 +590,22 @@ type capsFile struct {
 }
 
 func (c *capsFile) Get(which CapType, what Cap) bool {
-	var i uint
-	if what > 31 {
-		if c.data.version == 1 {
-			return false
-		}
-		i = uint(what) >> 5
-		what %= 32
+	i, bit, ok := capIndex(what)
+	if !ok {
+		return false
+	}
+	if i > 0 && c.data.version == 1 {
+		// v1 xattrs only carry the low 32-bit word.
+		return false
 	}
 
 	switch which {
 	case EFFECTIVE:
-		return (1<<uint(what))&c.data.effective[i] != 0
+		return (1<<bit)&c.data.effective[i] != 0
 	case PERMITTED:
-		return (1<<uint(what))&c.data.data[i].permitted != 0
+		return (1<<bit)&c.data.data[i].permitted != 0
 	case INHERITABLE:
-		return (1<<uint(what))&c.data.data[i].inheritable != 0
+		return (1<<bit)&c.data.data[i].inheritable != 0
 	}
 
 	return false
@@ -574,46 +646,44 @@ func (c *capsFile) Full(which CapType) bool {
 
 func (c *capsFile) Set(which CapType, caps ...Cap) {
 	for _, what := range caps {
-		var i uint
-		if what > 31 {
-			if c.data.version == 1 {
-				continue
-			}
-			i = uint(what) >> 5
-			what %= 32
+		i, bit, ok := capIndex(what)
+		if !ok {
+			continue
+		}
+		if i > 0 && c.data.version == 1 {
+			continue
 		}
 
 		if which&EFFECTIVE != 0 {
-			c.data.effective[i] |= 1 << uint(what)
+			c.data.effective[i] |= 1 << bit
 		}
 		if which&PERMITTED != 0 {
-			c.data.data[i].permitted |= 1 << uint(what)
+			c.data.data[i].permitted |= 1 << bit
 		}
 		if which&INHERITABLE != 0 {
-			c.data.data[i].inheritable |= 1 << uint(what)
+			c.data.data[i].inheritable |= 1 << bit
 		}
 	}
 }
 
 func (c *capsFile) Unset(which CapType, caps ...Cap) {
 	for _, what := range caps {
-		var i uint
-		if what > 31 {
-			if c.data.version == 1 {
-				continue
-			}
-			i = uint(what) >> 5
-			what %= 32
+		i, bit, ok := capIndex(what)
+		if !ok {
+			continue
+		}
+		if i > 0 && c.data.version == 1 {
+			continue
 		}
 
 		if which&EFFECTIVE != 0 {
-			c.data.effective[i] &= ^(1 << uint(what))
+			c.data.effective[i] &^= 1 << bit
 		}
 		if which&PERMITTED != 0 {
-			c.data.data[i].permitted &= ^(1 << uint(what))
+			c.data.data[i].permitted &^= 1 << bit
 		}
 		if which&INHERITABLE != 0 {
-			c.data.data[i].inheritable &= ^(1 << uint(what))
+			c.data.data[i].inheritable &^= 1 << bit
 		}
 	}
 }
@@ -650,6 +720,58 @@ func (c *capsFile) StringCap(which CapType) (ret string) {
 
 func (c *capsFile) String() (ret string) {
 	return mkString(c, INHERITABLE)
+}
+
+// SetOf returns a normalized copy of the requested capability set. The
+// returned [Set] preserves unknown bits verbatim.
+func (c *capsFile) SetOf(which CapType) Set {
+	var s Set
+	switch which {
+	case EFFECTIVE:
+		s = Set{lo: c.data.effective[0], hi: c.data.effective[1]}
+	case PERMITTED:
+		s = Set{lo: c.data.data[0].permitted, hi: c.data.data[1].permitted}
+	case INHERITABLE:
+		s = Set{lo: c.data.data[0].inheritable, hi: c.data.data[1].inheritable}
+	}
+	return s
+}
+
+// Sets replaces the bits of every set selected by which with those of s.
+// It returns an error if s contains a capability outside the kernel ABI
+// range; the in-memory state is left untouched in that case.
+func (c *capsFile) Sets(which CapType, s Set) error {
+	for _, cap := range s.List() {
+		if _, _, ok := capIndex(cap); !ok {
+			return fmt.Errorf("%w: %d", ErrInvalidCap, cap)
+		}
+	}
+	if which&EFFECTIVE != 0 {
+		c.data.effective[0], c.data.effective[1] = s.lo, s.hi
+	}
+	if which&PERMITTED != 0 {
+		c.data.data[0].permitted, c.data.data[1].permitted = s.lo, s.hi
+	}
+	if which&INHERITABLE != 0 {
+		c.data.data[0].inheritable, c.data.data[1].inheritable = s.lo, s.hi
+	}
+	return nil
+}
+
+// ParseSet parses s into a normalized [Set] and stores it in every set
+// selected by which. A parse error leaves the in-memory state untouched.
+func (c *capsFile) ParseSet(which CapType, s string) error {
+	set, err := ParseSet(s)
+	if err != nil {
+		return err
+	}
+	return c.Sets(which, set)
+}
+
+// CompareSet reports the relationship between the requested set and s.
+// Unknown bits participate in the comparison.
+func (c *capsFile) CompareSet(which CapType, s Set) SetComparison {
+	return compareSets(c.SetOf(which), s)
 }
 
 func (c *capsFile) Load() (err error) {
