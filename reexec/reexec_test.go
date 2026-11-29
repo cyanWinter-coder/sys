@@ -21,27 +21,79 @@ const (
 	testReExec  = "test-reexec"
 	testReExec2 = "test-reexec2"
 	testReExec3 = "test-reexec3"
+
+	testReExecWait       = "test-reexec-wait"
+	testReExecExitCode   = "test-reexec-exit-code"
+	testReExecSignal     = "test-reexec-signal"
+	testReExecIgnoreTerm = "test-reexec-ignore-term"
+
+	testReExecExitCodeValue = 42
 )
 
 var errTestEntrypointFailure = errors.New("test-reexec: simulated failure")
 
+// childEntrypoints returns the entrypoints used by subprocess tests, so a test
+// can install them in a local [reexec.Lifecycle] as well as in the process-wide
+// default one. The child selects its behavior from argv[0], so the functions
+// are identical in both registries.
+func childEntrypoints() []reexec.Entry {
+	return []reexec.Entry{
+		{Name: testReExec, Entrypoint: func(context.Context) error {
+			return errTestEntrypointFailure
+		}},
+		{Name: testReExec2, Entrypoint: func(context.Context) error {
+			var args string
+			if len(os.Args) > 1 {
+				args = fmt.Sprintf("(args: %#v)", os.Args[1:])
+			}
+			fmt.Println("Hello", testReExec2, args)
+			return nil
+		}},
+		{Name: testReExec3, Entrypoint: func(context.Context) error {
+			fmt.Println("Hello " + testReExec3)
+			time.Sleep(1 * time.Second)
+			os.Exit(0)
+			return nil
+		}},
+		{Name: testReExecWait, Entrypoint: func(ctx context.Context) error {
+			fmt.Println("child-wait")
+			// Wait must be interruptible by the parent's cancellation; sleeping
+			// in a select lets the context win without depending on signal
+			// delivery.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(30 * time.Second):
+				return nil
+			}
+		}},
+		{Name: testReExecExitCode, Entrypoint: func(context.Context) error {
+			fmt.Println("child-exit-code")
+			os.Exit(testReExecExitCodeValue)
+			return nil
+		}},
+		{Name: testReExecSignal, Entrypoint: func(context.Context) error {
+			fmt.Println("child-signal")
+			if err := signalSelf(); err != nil {
+				return err
+			}
+			time.Sleep(30 * time.Second)
+			return nil
+		}},
+		{Name: testReExecIgnoreTerm, Entrypoint: func(context.Context) error {
+			fmt.Println("child-ignore-term")
+			ignoreTerminationSignal()
+			fmt.Println("child-ignoring")
+			time.Sleep(30 * time.Second)
+			return nil
+		}},
+	}
+}
+
 func init() {
-	reexec.RegisterContext(testReExec, func(context.Context) error {
-		return errTestEntrypointFailure
-	})
-	reexec.RegisterContext(testReExec2, func(context.Context) error {
-		var args string
-		if len(os.Args) > 1 {
-			args = fmt.Sprintf("(args: %#v)", os.Args[1:])
-		}
-		fmt.Println("Hello", testReExec2, args)
-		return nil
-	})
-	reexec.Register(testReExec3, func() {
-		fmt.Println("Hello " + testReExec3)
-		time.Sleep(1 * time.Second)
-		os.Exit(0)
-	})
+	if err := reexec.RegisterAll(childEntrypoints()...); err != nil {
+		panic(err)
+	}
 
 	if ok, err := reexec.Dispatch(context.Background()); ok {
 		if err != nil {

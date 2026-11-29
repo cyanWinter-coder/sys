@@ -22,6 +22,32 @@
 // fork-without-exec in Go, since the runtime is not fork-safe once multiple
 // threads exist (see [os.StartProcess] and https://go.dev/issue/27505).
 //
+// # Lifecycle
+//
+// The package-level functions back one process-wide [Lifecycle], available as
+// [Default]. A Lifecycle gives the register → exec → init pipeline a single
+// commit point and one published terminal [Result] per request:
+//
+//   - Registrations are staged on a [Registration] and installed atomically by
+//     [Registration.Commit]. A duplicate or invalid entry is rejected without
+//     changing committed state, so the previously registered entrypoint stays
+//     usable and the registry generation is not advanced.
+//   - [Lifecycle.Exec] runs an entrypoint in the current process;
+//     [Lifecycle.Dispatch] selects it from argv[0]; [Lifecycle.Start] launches
+//     it as a child. Each accepts a request exactly once and publishes exactly
+//     one terminal result. A repeated request observes the published result,
+//     and a late cancellation cannot overwrite it.
+//   - [Lifecycle.Close] rejects new requests, terminates running children,
+//     waits for in-flight requests, and is safe to call repeatedly. Requests
+//     rejected by a closed Lifecycle, a missing name, or a failed start never
+//     replace the most recent successful result ([Lifecycle.LastResult]).
+//
+// The package-level [Register], [RegisterContext], [Init], and [Dispatch]
+// functions keep their signatures and error/panic behavior and are implemented
+// on top of [Default]. They additionally inherit the Lifecycle's request
+// semantics: a given entrypoint is executed at most once per process, and a
+// repeated call reports the result published by the first one.
+//
 // Example (multi-call binary):
 //
 //	package main
@@ -71,7 +97,6 @@ package reexec
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,42 +104,6 @@ import (
 
 	"github.com/moby/sys/reexec/internal/reexecoverride"
 )
-
-var entrypoints = make(map[string]func(context.Context) error)
-
-// Register associates name with an entrypoint function to be executed when
-// the current binary is invoked with argv[0] equal to name.
-//
-// Register is not safe for concurrent use; entrypoints must be registered
-// during program initialization, before calling [Dispatch] or [Init].
-// It panics if name contains a path component or is already registered.
-func Register(name string, entrypoint func()) {
-	registerEntrypoint(name, func(context.Context) error {
-		entrypoint()
-		return nil
-	})
-}
-
-// RegisterContext is like [Register] but the entrypoint receives a context and
-// reports success or failure by returning an error.
-//
-// RegisterContext is not safe for concurrent use; entrypoints must be
-// registered during program initialization, before calling [Dispatch] or [Init].
-// It panics if name contains a path component or is already registered.
-func RegisterContext(name string, entrypoint func(context.Context) error) {
-	registerEntrypoint(name, entrypoint)
-}
-
-func registerEntrypoint(name string, entrypoint func(context.Context) error) {
-	if filepath.Base(name) != name {
-		panic(fmt.Sprintf("reexec func does not expect a path component: %q", name))
-	}
-	if _, exists := entrypoints[name]; exists {
-		panic(fmt.Sprintf("reexec func already registered under name %q", name))
-	}
-
-	entrypoints[name] = entrypoint
-}
 
 // Dispatch checks whether the current process was invoked under a registered
 // name (based on filepath.Base(os.Args[0])).
@@ -126,7 +115,7 @@ func registerEntrypoint(name string, entrypoint func(context.Context) error) {
 // In the ok=true case, the caller should stop normal main execution (typically
 // by returning from main or calling os.Exit).
 func Dispatch(ctx context.Context) (bool, error) {
-	return dispatch(ctx)
+	return Default().Dispatch(ctx)
 }
 
 // Init checks whether the current process was invoked under a registered name
@@ -145,11 +134,7 @@ func Init() bool {
 }
 
 func dispatch(ctx context.Context) (bool, error) {
-	entrypoint, ok := entrypoints[filepath.Base(os.Args[0])]
-	if !ok {
-		return false, nil
-	}
-	return true, entrypoint(ctx)
+	return Default().Dispatch(ctx)
 }
 
 // Command returns an [*exec.Cmd] configured to re-execute the current binary,
